@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from pyrogram import enums, types
-from py_yt import Playlist, VideosSearch
+from py_yt import Playlist
 from ArtistMusic import config, logger, app, db
 from ArtistMusic.helpers import Track, utils
 
@@ -70,7 +70,7 @@ class YouTube:
         # Log configuration
         logger.info("=" * 50)
         logger.info("📹 YouTube Handler Initialized")
-        logger.info(f"🎵 API Priority: {'ENABLED' if self.enable_api else 'DISABLED'}")
+        logger.info(f"🎵 SMART MUSIC API v3 (required): {'ENABLED' if self.enable_api else 'DISABLED'}")
         if self.enable_api:
             logger.info(f"🔗 API URL: {self.api_url}")
             if self.artistbots_key:
@@ -78,7 +78,7 @@ class YouTube:
                 logger.info(f"🔑 API Key: {masked_key}")
             else:
                 logger.warning("⚠️ No API Key configured!")
-        logger.info(f"🍪 Cookies Fallback: {'ENABLED' if self.enable_cookies_fallback else 'DISABLED'}")
+        logger.info("🔒 API-only mode: cookies/yt-dlp fallback is not used for downloads")
         logger.info("=" * 50)
 
     # ───────────── bad-file detection / cleanup (touches ONLY the given video's files) ─────────────
@@ -253,45 +253,95 @@ class YouTube:
             return await self.download(video_id, is_live=True, video=video)
         return await self.download(video_id, video=video)
 
-    async def download_via_api(self, link: str, video: bool = False) -> Optional[str]:
-        """
-        Download audio/video using ArtistBots API (Primary Method).
-        
-        Args:
-            link: YouTube URL or video ID
-            video: True for video download, False for audio download
-        
-        Returns:
-            Path to downloaded file or None if failed
-        """
-        if not self.enable_api:
-            logger.debug("API is disabled in config")
-            return None
+    # ───────────── SMART MUSIC API v3.0.0 (required provider) ─────────────
+    API_RETRIES = 3            # total attempts on HTTP 502
+    API_BACKOFF_BASE = 1.5     # seconds; doubles each retry (1.5s, 3s)
 
-        if not self.api_url:
-            logger.debug("ARTISTBOTS_API_URL not configured")
-            return None
+    def _api_headers(self) -> dict:
+        return {"X-API-Key": self.artistbots_key, "Accept": "application/json, */*"}
 
-        # Extract video ID from URL
+    def _api_ready(self) -> bool:
+        if not self.enable_api or not self.api_url:
+            logger.error("[API] SMART MUSIC API is disabled or ARTISTBOTS_API_URL is not set (API-only mode)")
+            return False
+        if not self.artistbots_key:
+            logger.error("[API] ARTISTBOTS_KEY is not set; SMART MUSIC API requires it (API-only mode)")
+            return False
+        return True
+
+    @staticmethod
+    def _extract_video_id(link: str) -> str:
         if "v=" in link:
-            video_id = link.split("v=")[-1].split("&")[0]
-        elif "youtu.be" in link:
-            video_id = link.split("/")[-1].split("?")[0]
-        else:
-            video_id = link
+            return link.split("v=")[-1].split("&")[0]
+        if "youtu.be" in link:
+            return link.split("/")[-1].split("?")[0]
+        return link
 
-        if not video_id or len(video_id) < 3:
-            logger.debug(f"Invalid video ID: {video_id}")
+    async def _api_request(self, path: str, params: dict, timeout: int, handler):
+        """Call `handler(response)` for a GET on the API.
+
+        HTTP 502 is retried (API_RETRIES attempts, exponential backoff). Any other
+        non-200 status is logged and fails immediately. Returns handler's result or None.
+        """
+        url = f"{self.api_url.rstrip('/')}{path}"
+        for attempt in range(1, self.API_RETRIES + 1):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        url,
+                        params=params,
+                        headers=self._api_headers(),
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as response:
+                        logger.info(f"[API] GET {path} -> HTTP {response.status} (attempt {attempt}/{self.API_RETRIES})")
+                        if response.status == 200:
+                            return await handler(response)
+                        try:
+                            detail = (await response.text())[:300]
+                        except Exception:
+                            detail = ""
+                        if response.status == 502:
+                            logger.error(f"[API] 502 Bad Gateway from SMART MUSIC API on {path}: {detail}")
+                            if attempt < self.API_RETRIES:
+                                delay = self.API_BACKOFF_BASE * (2 ** (attempt - 1))
+                                logger.warning(f"[API] retrying {path} in {delay:.1f}s")
+                                await asyncio.sleep(delay)
+                                continue
+                            logger.error(f"[API] giving up on {path} after {self.API_RETRIES} attempts (HTTP 502)")
+                            return None
+                        if response.status in (401, 403):
+                            logger.error(f"[API] HTTP {response.status}: API key rejected. Check ARTISTBOTS_KEY. {detail}")
+                        else:
+                            logger.error(f"[API] HTTP {response.status} on {path}: {detail}")
+                        return None
+            except asyncio.TimeoutError:
+                logger.error(f"[API] timeout on {path} after {timeout}s")
+                return None
+            except aiohttp.ClientError as e:
+                logger.error(f"[API] client error on {path}: {type(e).__name__}: {e}")
+                return None
+            except Exception as e:
+                logger.error(f"[API] unexpected error on {path}: {type(e).__name__}: {e}")
+                return None
+        return None
+
+    async def download_via_api(self, link: str, video: bool = False) -> Optional[str]:
+        """Download media with SMART MUSIC API GET /api/v1/download (the only provider).
+
+        type=audio for music, type=video for video. Returns the file path or None.
+        """
+        if not self._api_ready():
             return None
 
-        DOWNLOAD_DIR = "downloads"
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-        
-        # Set file extension based on type
-        file_ext = ".mp4" if video else ".mp3"
-        file_path = os.path.join(DOWNLOAD_DIR, f"{video_id}{file_ext}")
+        video_id = self._extract_video_id(link)
+        if not video_id or len(video_id) < 3:
+            logger.error(f"[API] invalid video id: {video_id!r}")
+            return None
 
-        # Check if already downloaded
+        os.makedirs("downloads", exist_ok=True)
+        media_type = "video" if video else "audio"
+        file_path = os.path.join("downloads", f"{video_id}{'.mp4' if video else '.mp3'}")
+
         if os.path.exists(file_path):
             if self.is_bad_media_file(file_path):
                 logger.warning(f"Cached file is broken, re-downloading: {file_path}")
@@ -300,119 +350,51 @@ class YouTube:
                 except OSError:
                     pass
             else:
-                logger.debug(f"File already exists: {file_path}")
                 return file_path
 
-        try:
-            download_type = "video" if video else "audio"
-            logger.info(f"🚀 [API PRIMARY] Trying ArtistBots API for {video_id} (type: video, mode: {download_type})")
-            
-            # Prepare API parameters
-            params = {
-                "url": video_id,
-                # always fetch the video form; /play still streams audio only (see calls.py)
-                "type": "video",
-            }
-            
-            # Add API key if available
-            if self.artistbots_key:
-                params["api_key"] = self.artistbots_key
-                logger.debug(f"Using API key: {self.artistbots_key[:8]}...")
-            else:
-                logger.warning("No ArtistBots API key configured!")
+        logger.info(f"[API] downloading {video_id} (type={media_type})")
+        tmp_path = file_path + ".part"
+
+        async def _save(response) -> Optional[str]:
+            ctype = (response.headers.get("content-type") or "").lower()
+            if any(t in ctype for t in ("json", "html", "text/")):
+                try:
+                    body = (await response.text())[:300]
+                except Exception:
+                    body = ""
+                logger.error(f"[API] HTTP 200 but non-media body ({ctype}) for {video_id}: {body}")
                 return None
-            
-            async with aiohttp.ClientSession() as session:
-                api_endpoint = f"{self.api_url.rstrip('/')}/download"
-                logger.debug(f"Calling API: {api_endpoint}")
-                
-                async with session.get(
-                    api_endpoint,
-                    params=params,
-                    timeout=aiohttp.ClientTimeout(total=self.api_stream_timeout),
-                ) as response:
-                    logger.debug(f"API response status: {response.status}")
-                    
-                    if response.status != 200:
-                        try:
-                            error_text = await response.text()
-                            logger.error(f"API returned status {response.status}: {error_text[:200]}")
-                        except:
-                            logger.error(f"API returned status {response.status}")
-                        return None
-                    
-                    # Handle direct binary download
-                    logger.info(f"📥 Downloading {download_type} via API for {video_id}...")
-                    
-                    # Get total file size if available
-                    content_length = response.headers.get('content-length')
-                    if content_length:
-                        file_size_mb = int(content_length) / (1024 * 1024)
-                        logger.info(f"📦 File size: {file_size_mb:.2f} MB")
-                    
-                    # Download file with progress
-                    downloaded = 0
-                    last_log = 0
-                    # Content-Type guard: API sometimes sends JSON/HTML error with status 200
-                    ctype = (response.headers.get("content-type") or "").lower()
-                    if any(t in ctype for t in ("json", "html", "text/")):
-                        try:
-                            body = (await response.text())[:200]
-                        except Exception:
-                            body = ""
-                        logger.error(f"❌ API returned non-media content ({ctype}) for {video_id}: {body}")
-                        return None
+            with open(tmp_path, "wb") as f:
+                async for chunk in response.content.iter_chunked(65536):
+                    f.write(chunk)
+            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+                logger.error(f"[API] empty download for {video_id}")
+                return None
+            if self.is_bad_media_file(tmp_path):
+                logger.error(f"[API] download for {video_id} is not valid media")
+                return None
+            if os.path.exists(file_path):
+                return file_path
+            os.replace(tmp_path, file_path)
+            logger.info(f"[API] saved {file_path} ({os.path.getsize(file_path) / 1048576:.2f} MB)")
+            return file_path
 
-                    # Download to a temp file; only moved to final path after validation
-                    tmp_path = file_path + ".part"
-                    with open(tmp_path, "wb") as f:
-                        async for chunk in response.content.iter_chunked(65536):  # 64KB chunks
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            
-                            # Log progress every 5MB
-                            if downloaded - last_log >= 5 * 1024 * 1024:
-                                progress_mb = downloaded / (1024 * 1024)
-                                if content_length:
-                                    total_mb = int(content_length) / (1024 * 1024)
-                                    percent = (downloaded / int(content_length)) * 100
-                                    logger.info(f"📊 Progress: {progress_mb:.1f}/{total_mb:.1f} MB ({percent:.1f}%)")
-                                else:
-                                    logger.info(f"📊 Downloaded: {progress_mb:.1f} MB")
-                                last_log = downloaded
-                    
-                    # Verify file was created and has content
-                    if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
-                        # Sniff first bytes: reject JSON / HTML / text error bodies
-                        with open(tmp_path, "rb") as _f:
-                            head = _f.read(512).lstrip()
-                        if head[:1] in (b"{", b"[", b"<") or head[:5].lower() in (b"error", b"<!doc"):
-                            logger.error(f"❌ API sent non-media data for {video_id}: {head[:120]!r}")
-                            os.remove(tmp_path)
-                            return None
-                        # Never overwrite an existing cached file
-                        if os.path.exists(file_path):
-                            os.remove(tmp_path)
-                            return file_path
-                        os.replace(tmp_path, file_path)
-                        file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-                        logger.info(f"✅ [API SUCCESS] Downloaded: {file_path} ({file_size_mb:.2f} MB)")
-                        return file_path
-                    else:
-                        logger.error(f"❌ API download failed: file is empty or not created")
-                        if os.path.exists(tmp_path):
-                            os.remove(tmp_path)
-                        return None
-
-        except asyncio.TimeoutError:
-            logger.error(f"⏰ API timeout for {video_id} after {self.api_stream_timeout} seconds")
-            return None
-        except aiohttp.ClientError as e:
-            logger.error(f"🌐 API client error for {video_id}: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"❌ API download failed for {video_id}: {type(e).__name__}: {e}")
-            return None
+        try:
+            result = await self._api_request(
+                "/api/v1/download",
+                {"url": video_id, "type": media_type},
+                self.api_stream_timeout,
+                _save,
+            )
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        if not result:
+            logger.error(f"[API] download failed for {video_id} (type={media_type}); media temporarily unavailable")
+        return result
 
     async def download_via_cookies(self, video_id: str, video: bool = False) -> Optional[str]:
         """
@@ -621,35 +603,34 @@ class YouTube:
                 fresh.video = False
                 return fresh
 
-        try:
-            _search = VideosSearch(query, limit=1)
-            results = await _search.next()
-        except Exception as e:
-            logger.warning(f"⚠️ YouTube search failed for '{query}': {e}")
-            return None
-
-        if results and results["result"]:
-            data = results["result"][0]
+        data = await self._api_search(query)
+        if data:
             duration = data.get("duration")
-            is_live = duration is None or duration == "LIVE"
-
+            if isinstance(duration, (int, float)):
+                duration = f"{int(duration)//60}:{int(duration)%60:02d}"
+            is_live = bool(data.get("is_live")) or duration in (None, "", "LIVE")
+            channel = data.get("channel")
+            if isinstance(channel, dict):
+                channel = channel.get("name")
+            vid = data.get("id") or data.get("video_id") or data.get("videoId")
+            title = str(data.get("title") or "Unknown")
+            thumb = data.get("thumbnail") or ""
+            if isinstance(thumb, list):
+                thumb = (thumb[-1].get("url") if thumb and isinstance(thumb[-1], dict) else "") or ""
             track = Track(
-                id=data.get("id"),
-                channel_name=data.get("channel", {}).get("name"),
+                id=vid,
+                channel_name=channel or data.get("channel_name") or data.get("uploader"),
                 duration=duration if not is_live else "LIVE",
                 duration_sec=0 if is_live else utils.to_seconds(duration),
                 message_id=m_id,
-                title=data.get("title")[:25],
-                thumbnail=data.get("thumbnails", [{}])[-1].get("url").split("?")[0],
-                url=data.get("link"),
-                view_count=data.get("viewCount", {}).get("short"),
+                title=title[:25],
+                thumbnail=str(thumb).split("?")[0],
+                url=data.get("url") or data.get("link") or f"{self.base}{vid}",
+                view_count=data.get("view_count") or data.get("views"),
                 is_live=is_live,
             )
 
-            # Cache result
             self.search_cache[cache_key] = (track, current_time)
-            
-            # Clean old cache entries
             if len(self.search_cache) > 100:
                 oldest_key = min(self.search_cache.keys(),
                                  key=lambda k: self.search_cache[k][1])
@@ -657,6 +638,33 @@ class YouTube:
 
             return replace(track)
         return None
+
+    async def _api_search(self, query: str) -> Optional[dict]:
+        """First result of SMART MUSIC API GET /api/v1/search?q=..., or None."""
+        if not self._api_ready():
+            return None
+        q = query.strip()
+        if len(q) < 2:
+            return None
+
+        async def _parse(response):
+            payload = await response.json(content_type=None)
+            items = payload
+            if isinstance(payload, dict):
+                for key in ("results", "items", "data", "videos", "tracks"):
+                    if isinstance(payload.get(key), list):
+                        items = payload[key]
+                        break
+            if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+                logger.warning(f"[API] search returned no results for {q!r}")
+                return None
+            item = items[0]
+            if not (item.get("id") or item.get("video_id") or item.get("videoId")):
+                logger.error(f"[API] search result has no video id: keys={list(item.keys())}")
+                return None
+            return item
+
+        return await self._api_request("/api/v1/search", {"q": q[:200]}, self.api_timeout, _parse)
 
     async def playlist(self, limit: int, user: str, url: str) -> list[Track]:
         """Extract tracks from a YouTube playlist."""
@@ -958,35 +966,12 @@ class YouTube:
         if cached_path:
             return cached_path
 
-        # Normal video/audio download - API FIRST, then cookies
-        result = None
-        
-        # Try API first (Primary)
-        if self.enable_api and self.api_url and self.artistbots_key:
-            logger.info(f"🎯 [PRIORITY 1] Trying API download for {video_id}")
-            result = await self.download_via_api(self.base + video_id, video=video)
-            
-            if result:
-                logger.info(f"✅ [SUCCESS] Downloaded via API: {video_id}")
-                asyncio.create_task(self.cache_to_logger(video_id, result, video=video))
-                return result
-            else:
-                logger.warning(f"⚠️ [API FAILED] {video_id}, trying cookies fallback...")
-        
-        # Try cookies as fallback (Secondary)
-        if self.enable_cookies_fallback:
-            logger.info(f"🍪 [PRIORITY 2] Trying cookies download for {video_id}")
-            result = await self.download_via_cookies(video_id, video=video)
-            
-            if result:
-                logger.info(f"✅ [SUCCESS] Downloaded via cookies: {video_id}")
-                asyncio.create_task(self.cache_to_logger(video_id, result, video=video))
-                return result
-            else:
-                logger.error(f"❌ [COOKIES FAILED] Could not download {video_id}")
-        
-        # Both methods failed
-        if not result:
-            logger.error(f"❌ [FAILED] All download methods failed for {video_id}")
-        
-        return result
+        # API-only mode: SMART MUSIC API is the sole provider. No cookies / yt-dlp fallback.
+        result = await self.download_via_api(self.base + video_id, video=video)
+        if result:
+            logger.info(f"[API] downloaded {video_id}")
+            asyncio.create_task(self.cache_to_logger(video_id, result, video=video))
+            return result
+
+        logger.error(f"[API] media unavailable for {video_id}; no fallback downloader used (API-only mode)")
+        return None

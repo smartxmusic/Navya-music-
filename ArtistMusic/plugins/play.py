@@ -420,11 +420,9 @@ async def play_hndlr(
         if not file.file_path:
             await safe_edit(
                 sent,
-                "<blockquote>❌ Failed to stream media.\n\n"
-                "Possible reasons:\n"
-                "• YouTube bot detection (try again in a moment)\n"
-                "• Video is region-blocked or private\n"
-                "• Age-restricted content\n\n"
+                "<blockquote>❌ This media is temporarily unavailable.\n\n"
+                "The music service could not deliver it right now. "
+                "Please try again in a moment.\n\n"
                 f"Support: {config.SUPPORT_CHAT}</blockquote>"
             )
             return
