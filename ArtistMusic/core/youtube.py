@@ -325,6 +325,52 @@ class YouTube:
                 return None
         return None
 
+    # ───────────── video diagnostics (video only; audio path never calls these) ─────────────
+    @staticmethod
+    def _sniff_container(path: str) -> str:
+        """Identify the container from magic bytes: mp4/webm/mkv/mp3/ogg/flac/wav/unknown."""
+        try:
+            with open(path, "rb") as f:
+                h = f.read(16)
+        except OSError:
+            return "unreadable"
+        if h[4:8] == b"ftyp":
+            return "mp4"
+        if h[:4] == b"\x1a\x45\xdf\xa3":
+            return "webm/mkv"
+        if h[:3] == b"ID3" or (len(h) > 1 and h[0] == 0xFF and (h[1] & 0xE0) == 0xE0):
+            return "mp3"
+        if h[:4] == b"OggS":
+            return "ogg"
+        if h[:4] == b"fLaC":
+            return "flac"
+        if h[:4] == b"RIFF":
+            return "wav/avi"
+        return "unknown"
+
+    @staticmethod
+    async def _probe_streams(path: str) -> Optional[list]:
+        """Return [(codec_type, codec_name)] using ffprobe, or None when ffprobe is unavailable."""
+        import shutil
+        import json as _json
+        exe = shutil.which("ffprobe")
+        if not exe:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe, "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+                "-of", "json", path,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+            if proc.returncode != 0:
+                logger.error(f"[VIDEO] ffprobe failed rc={proc.returncode}: {err.decode(errors='ignore')[:200]}")
+                return []
+            return [(s.get("codec_type"), s.get("codec_name")) for s in _json.loads(out or b"{}").get("streams", [])]
+        except Exception as e:
+            logger.warning(f"[VIDEO] ffprobe error: {type(e).__name__}: {e}")
+            return None
+
     async def download_via_api(self, link: str, video: bool = False) -> Optional[str]:
         """Download media with SMART MUSIC API GET /api/v1/download (the only provider).
 
@@ -364,12 +410,36 @@ class YouTube:
                     body = ""
                 logger.error(f"[API] HTTP 200 but non-media body ({ctype}) for {video_id}: {body}")
                 return None
+            if video:
+                logger.info(
+                    f"[VIDEO] {video_id} response: content-type={ctype!r} "
+                    f"content-length={response.headers.get('content-length')} "
+                    f"content-disposition={response.headers.get('content-disposition')!r} "
+                    f"encoding={response.headers.get('content-encoding')!r}"
+                )
             with open(tmp_path, "wb") as f:
                 async for chunk in response.content.iter_chunked(65536):
                     f.write(chunk)
             if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
                 logger.error(f"[API] empty download for {video_id}")
                 return None
+            if video:
+                size = os.path.getsize(tmp_path)
+                expected = response.headers.get("content-length")
+                container = self._sniff_container(tmp_path)
+                logger.info(f"[VIDEO] {video_id} received {size} bytes, container={container}")
+                if expected and expected.isdigit() and not response.headers.get("content-encoding") and int(expected) != size:
+                    logger.error(f"[VIDEO] {video_id} truncated: got {size} of {expected} bytes")
+                    return None
+                if container in ("mp3", "ogg", "flac", "unknown"):
+                    logger.error(f"[VIDEO] {video_id} body is not a video container (sniffed={container}, content-type={ctype!r})")
+                    return None
+                streams = await self._probe_streams(tmp_path)
+                if streams is not None:
+                    logger.info(f"[VIDEO] {video_id} streams: {streams}")
+                    if not any(t == "video" for t, _ in streams):
+                        logger.error(f"[VIDEO] {video_id} API returned audio-only/no video stream: {streams}")
+                        return None
             if self.is_bad_media_file(tmp_path):
                 logger.error(f"[API] download for {video_id} is not valid media")
                 return None
@@ -842,6 +912,11 @@ class YouTube:
         try:
             caption = f"🎵 <b>Cached Track</b>\n\n<b>ID:</b> <code>{video_id}</code>"
             if video:
+                size_mb = os.path.getsize(file_path) / 1048576
+                logger.info(f"[VIDEO] uploading {video_id} to logger group ({size_mb:.1f} MB)")
+                if size_mb > 2000:
+                    logger.error(f"[VIDEO] {video_id} is {size_mb:.0f} MB, above Telegram's 2000 MB limit; not uploading")
+                    return
                 sent = await app.send_video(
                     chat_id=config.LOGGER_ID,
                     video=file_path,
@@ -870,6 +945,8 @@ class YouTube:
             await db.set_song_cache(video_id, tg_file_id, sent.id, video=video)
             logger.info(f"📥 Cached {video_id} to logger group for instant future plays")
         except Exception as e:
+            if video:
+                logger.error(f"[VIDEO] logger upload failed for {video_id}: {type(e).__name__}: {e}")
             logger.warning(f"⚠️ Failed to cache {video_id} to logger group: {e}")
         finally:
             self._uploading.discard(ukey)
