@@ -15,6 +15,7 @@
 # ==========================================================
 
 import asyncio
+import os
 import logging
 from ntgcalls import ConnectionNotFound, TelegramServerError
 from pyrogram import enums, errors
@@ -274,6 +275,15 @@ class TgCall(PyTgCalls):
             if is_video
             else types.MediaStream.Flags.IGNORE
         )
+
+        if is_video:
+            try:
+                logger.info(
+                    f"[VIDEO] playing {media.file_path} in {chat_id}: "
+                    f"size={os.path.getsize(media.file_path) if os.path.exists(str(media.file_path)) else 'n/a'}"
+                )
+            except Exception:
+                pass
 
         stream = types.MediaStream(
             media_path=media.file_path,
